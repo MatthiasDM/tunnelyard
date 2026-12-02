@@ -330,6 +330,12 @@ connect_strongswan() {
     ike="${VPN_IKE_PROPOSAL:-aes128-sha256-modp1536,aes256-sha256-modp1536,aes128-sha1-modp1536,aes256-sha1-modp1536}"
     esp="${VPN_ESP_PROPOSAL:-aes128-sha256,aes256-sha256,aes128-sha1,aes256-sha1}"
 
+    # rightid defaults to %any: a FortiGate in aggressive mode sends its own IP
+    # as the responder ID (IDir), not the server FQDN, so strongSwan's default
+    # (expect rightid == right) rejects it with INVALID_ID_INFORMATION before
+    # XAuth even starts. The PSK + XAuth do the real authentication; the peer's
+    # self-asserted ID is not a trust anchor here, same as FortiClient. Override
+    # with VPN_RIGHTID if a particular gateway sends a verifiable ID.
     cat > /etc/ipsec.conf <<EOF
 config setup
     uniqueids=no
@@ -342,6 +348,7 @@ conn $conn
     leftsourceip=%config
     leftid=$VPN_IKE_GROUP
     right=$VPN_SERVER
+    rightid=${VPN_RIGHTID:-%any}
     rightsubnet=${VPN_RIGHTSUBNET:-0.0.0.0/0}
     xauth=client
     xauth_identity=$VPN_USER
@@ -368,11 +375,31 @@ EOF
     i=0
     while [ ! -S /run/charon.ctl ] && [ "$i" -lt 30 ]; do i=$((i + 1)); sleep 0.5; done
 
-    if ipsec up "$conn"; then
+    # 'ipsec up' streams charon's negotiation (what you see in 'tunnelyard
+    # logs'), so keep it visible -- but do not trust its exit status. In
+    # aggressive mode stroke 'up' can return success even when charon rejected
+    # the peer and tore the SA down (e.g. an ID mismatch answered with
+    # N(INVAL_ID)). The only honest signal that the tunnel is actually usable
+    # is an INSTALLED CHILD_SA, so wait for one before printing the marker --
+    # which also gates tunnelyard's auto-detach, so a false positive would park
+    # a dead tunnel as "up".
+    ipsec up "$conn" || true
+
+    established=0
+    i=0
+    while [ "$i" -lt 10 ]; do
+        if ipsec status "$conn" 2>/dev/null | grep -q 'INSTALLED'; then
+            established=1
+            break
+        fi
+        i=$((i + 1)); sleep 1
+    done
+
+    if [ "$established" -eq 1 ]; then
         log "IPsec established -- $VPN_SERVER"
         ipsec statusall 2>/dev/null | grep -iE 'ESTABLISHED|INSTALLED|remote|assigned' | sed "s/^/[$conn] /" >&2 || true
     else
-        die "IPsec negotiation failed -- check PSK, XAuth password, and proposals (VPN_IKE_PROPOSAL / VPN_ESP_PROPOSAL). Run 'tunnelyard logs $conn' for charon output."
+        die "IPsec negotiation failed -- no CHILD_SA installed. Check PSK, XAuth password, and proposals (VPN_IKE_PROPOSAL / VPN_ESP_PROPOSAL). Run 'tunnelyard logs $conn' for charon output."
     fi
     idle
 }
